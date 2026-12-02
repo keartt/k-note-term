@@ -203,36 +203,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               && m.currentURL == memo && FileManager.default.fileExists(atPath: memo.path), "문법 변경 → 메모 확장자 변경 (\(asJSON.lastPathComponent) → \(m.currentURL?.lastPathComponent ?? ""))")
         m.closeCurrent()
 
-        // 에디터 분할 (⌘\\): 탭 바 하나, 탭 클릭 = 활성 칸, ⌥클릭 = 다른 칸
+        // 에디터 분할: 탭 우클릭(오른쪽/아래에서 보기) · 드래그 = 그 탭을 다른 칸으로, 칸마다 탭 따로
         let sa = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("knt-split-a-\(getpid()).txt")
         let sb2 = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("knt-split-b-\(getpid()).txt")
         try? "aaa".write(to: sa, atomically: true, encoding: .utf8)
         try? "bbb".write(to: sb2, atomically: true, encoding: .utf8)
+        let (na, nb) = (sa.lastPathComponent, sb2.lastPathComponent)
         m.open(sb2); m.open(sa)
-        send(#selector(MainController.toggleEditorSplit))
-        let same = m.paneDocNames
-        check(m.isSplit && same == [sa.lastPathComponent, sa.lastPathComponent] && m.activePane == 1, "⌘\\ 분할 = 같은 파일 두 칸 (\(same))")
+        if let ia = m.docs.firstIndex(where: { $0.url == sa }) { m.openSplit(ia, vertical: true) }
+        check(m.isSplit && m.editorSplitVertical && m.activePane == 1 && m.paneTabNames[1] == [na] && !m.paneTabNames[0].contains(na)
+              && m.paneDocNames[0] == nb, "오른쪽에서 보기 = 탭을 오른쪽 칸으로 이동 (\(m.paneDocNames))")
+        let leftTabs = m.paneTabNames[0]
         m.open(sb2)
-        check(m.paneDocNames == [sa.lastPathComponent, sb2.lastPathComponent] && m.paneTexts == ["aaa", "bbb"],
-              "분할 중 탭 클릭 = 활성 칸에만 표시, 다른 칸 내용은 그대로 (\(m.paneTexts))")
-        let titles = m.tabTitles
-        check(titles.contains { $0.hasPrefix(sa.lastPathComponent) && $0.hasSuffix("◧") } && titles.contains { $0.hasPrefix(sb2.lastPathComponent) && $0.hasSuffix("◨") },
-              "탭에 ◧/◨ 칸 표시")
-        m.window.makeFirstResponder(m.editorText)
-        let typedPane = m.activePane
-        if let ia = m.docs.firstIndex(where: { $0.url == sa }) { m.openInOther(ia) }
-        check(m.activePane != typedPane && m.paneDocNames[m.activePane] == sa.lastPathComponent, "⌥클릭(다른 쪽에 열기) = 반대 칸")
-        let beforeMove = m.activePane   // 위에서 반대 칸(0 = 왼쪽)으로 옮겨 둔 상태
+        check(m.paneTabNames[1] == [na, nb] && m.paneTabNames[0] == leftTabs && m.paneTexts == ["bbb", "bbb"], "칸마다 탭 따로 (같은 파일은 공유)")
+        send(#selector(MainController.focusPrevArea))
+        check(m.activePane == 0, "⌃⌘← 오른쪽 칸 → 왼쪽 칸")
         send(#selector(MainController.focusNextArea))
-        check(beforeMove == 0 && m.activePane == 1, "⌃⌘→ 왼쪽 칸 → 오른쪽 칸 (\(beforeMove) → \(m.activePane))")
-        // 칸에 떠 있는 탭을 닫으면 그 칸은 다음 탭으로
-        m.window.makeFirstResponder(m.editorText)
-        if let ib = m.docs.firstIndex(where: { $0.url == sb2 }) { m.openInOther(ib) }
         if let ib = m.docs.firstIndex(where: { $0.url == sb2 }) { m.closeTabAt(ib) }
-        check(m.isSplit && !m.paneDocNames.contains(sb2.lastPathComponent) && !m.paneDocNames.contains("-"), "분할 칸의 탭 닫기 → 다음 탭 (\(m.paneDocNames))")
-        send(#selector(MainController.rotateEditorSplit))
-        send(#selector(MainController.toggleEditorSplit))
-        check(!m.isSplit && m.paneDocNames.count == 1, "⌘\\ 다시 = 합치기")
+        check(m.isSplit && m.paneDocNames == [nb, na] && m.paneTabNames[0].contains(nb), "분할 칸의 탭 닫기 → 그 칸의 다음 탭, 다른 칸은 그대로 (\(m.paneDocNames))")
+        m.debugMoveTab(0, from: 1, to: 0)
+        check(!m.isSplit && m.docs.contains { $0.url == sa } && m.currentURL == sa, "칸의 마지막 탭을 다른 칸으로 끌면 합치기")
+        if let ia = m.docs.firstIndex(where: { $0.url == sa }) { m.openSplit(ia, vertical: false) }
+        check(m.isSplit && !m.editorSplitVertical && m.activePane == 1 && m.paneTabNames[1] == [na], "아래에서 보기")
+        m.openSplit(0, vertical: true)   // 아래 칸을 다시 좌우로 → 3칸 (탭 하나뿐 = 양쪽에 같은 파일)
+        check(m.paneTabNames.count == 3 && m.paneTabNames[1] == [na] && m.paneTabNames[2] == [na] && m.activePane == 2, "아래 칸을 다시 오른쪽으로 나눔 = 3칸 (\(m.paneTabNames.count))")
+        m.openSplit(0, vertical: false)
+        m.openSplit(0, vertical: true)
+        check(m.paneTabNames.count == 4, "최대 4분할 (\(m.paneTabNames.count))")
+        while m.isSplit, let k = m.paneTabNames.lastIndex(where: { $0 == [na] }) { m.debugActivate(k); m.closeTabAt(0) }
+        check(!m.isSplit && m.paneDocNames.count == 1, "칸의 마지막 탭 닫기 = 칸 닫기 (\(m.paneTabNames.count))")
+        if let ib = m.docs.firstIndex(where: { $0.url == sb2 }) { m.closeTabAt(ib) }
         if let ia = m.docs.firstIndex(where: { $0.url == sa }) { m.closeTabAt(ia) }
         try? FileManager.default.removeItem(at: sa); try? FileManager.default.removeItem(at: sb2)
 
@@ -263,6 +263,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let hit = m.window.contentView?.superview?.hitTest(m.window.contentView!.superview!.convert(p, from: nil))
         check(hit?.isDescendant(of: bar) ?? false, "헤더 탭 클릭 가능 (hit=\(hit.map { String(describing: type(of: $0)) } ?? "nil"), bar=\(bar.frame), tabs=\(m.docs.count))")
         if needTmp { m.closeCurrent() }
+
+        // 헤더 탭을 마우스로 끌어 에디터 오른쪽에 놓기 (실제 이벤트 경로)
+        try? "x".write(to: hitTmp, atomically: true, encoding: .utf8)
+        m.open(hitTmp)
+        m.window.contentView?.layoutSubtreeIfNeeded()
+        if let tab = m.editorTabs.debugTabView(m.docs.count - 1) {
+            let from = tab.convert(NSPoint(x: tab.bounds.midX, y: tab.bounds.midY), to: nil)
+            let body = m.debugEditorBody
+            let to = body.convert(NSPoint(x: body.bounds.maxX - 30, y: body.bounds.midY), to: nil)
+            func ev(_ t: NSEvent.EventType, _ p: NSPoint) -> NSEvent {
+                NSEvent.mouseEvent(with: t, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                   windowNumber: m.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+            }
+            for k in 1...5 { NSApp.postEvent(ev(.leftMouseDragged, NSPoint(x: from.x + (to.x - from.x) * CGFloat(k) / 5, y: from.y + (to.y - from.y) * CGFloat(k) / 5)), atStart: false) }
+            NSApp.postEvent(ev(.leftMouseUp, to), atStart: false)
+            m.window.sendEvent(ev(.leftMouseDown, from))
+        }
+        check(m.isSplit && m.paneTabNames[safe: 1] == [hitTmp.lastPathComponent], "헤더 탭 드래그 → 오른쪽 분할 (\(m.paneTabNames.map(\.count)))")
+        if m.isSplit { m.debugMoveTab(0, from: 1, to: 0) }
+        if let i = m.docs.firstIndex(where: { $0.url == hitTmp }) { m.closeTabAt(i) }
 
         // 사이드바 너비를 바꾼 뒤 레이아웃이 다시 돌아도 유지되는지
         if !m.sidebarVisible { send(#selector(MainController.toggleSidebar)) }
@@ -497,16 +517,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             send(#selector(MainController.splitVertical))
             // 에디터 분할 모습: 왼쪽 Theme.swift, 오른쪽 README.md, 포커스 = 오른쪽 칸
             m.window.makeFirstResponder(m.editorText)
-            send(#selector(MainController.toggleEditorSplit))
             m.open(URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
                 .appendingPathComponent("../../../../README.md").standardizedFileURL)
+            m.openSplit(m.docs.count - 1, vertical: true)
             RunLoop.main.run(until: Date().addingTimeInterval(1.5))
             let v = m.window.contentView!.superview!
             if let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
                 v.cacheDisplay(in: v.bounds, to: rep)
                 try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
             }
-            send(#selector(MainController.toggleEditorSplit))
             send(#selector(MainController.closeTab))
             send(#selector(MainController.toggleSidebar))
             send(#selector(MainController.toggleTerminal))
@@ -571,8 +590,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("터미널", #selector(MainController.toggleTerminal), "t", [.command, .shift]),
             item("에디터", #selector(MainController.toggleEditor), "e", [.command, .shift]),
             item("마크다운 미리보기", #selector(MainController.togglePreview), "p", [.command, .shift]),
-            item("에디터 분할 / 합치기", #selector(MainController.toggleEditorSplit), "\\"),
-            item("에디터 분할 방향 바꾸기", #selector(MainController.rotateEditorSplit), "\\", [.command, .option]),
             item("상단 탭바 숨기기 (전체 화면)", #selector(MainController.toggleFocusMode), "f", [.command, .shift]),
             .separator(),
             item("글자 크게", #selector(MainController.fontBigger), "="),

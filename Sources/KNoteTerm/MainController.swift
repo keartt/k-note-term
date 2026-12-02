@@ -18,10 +18,9 @@ struct AppState: Codable {
     var editorFontSize: Double?
     var sidebarWidth: Double?
     var downloadsAdded: Bool?
-    var paneTabs: [String]?               // 에디터 분할 시 두 칸의 파일
+    var editorLayout: PaneNode?           // 에디터 분할 트리 (분할 안 했으면 nil)
     var activePane: Int?
     var editorHidden: Bool?
-    var splitVertical: Bool?             // 처음 한 번 다운로드 폴더를 탐색기 탭으로 넣었는지
 
     static let file = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("KNoteTerm/state.json")
@@ -32,6 +31,15 @@ struct AppState: Codable {
         try? FileManager.default.createDirectory(at: Self.file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? JSONEncoder().encode(self).write(to: Self.file, options: .atomic)
     }
+}
+
+/// 에디터 분할 트리 저장용: 분할(vertical + 자식 2) 또는 칸(탭 목록)
+struct PaneNode: Codable {
+    var vertical: Bool?
+    var children: [PaneNode]?
+    var tabs: [String]?
+    var selected: Int?
+    var firstLeaf: PaneNode { children?.first?.firstLeaf ?? self }
 }
 
 final class Doc {
@@ -287,8 +295,21 @@ final class EditorPane: NSView {
     let previewView = WKWebView()
     let ring = FocusRing()
     var ruler: LineNumberRuler!
-    /// 이 칸에 보이는 문서 (탭 목록 docs 가 소유)
+    /// 이 칸의 탭들 (칸마다 따로)
+    var docs: [Doc] = []
+    /// 이 칸에 보이는 문서 (docs 가 소유)
     weak var doc: Doc?
+    /// 분할했을 때만 보이는 칸 위 탭 바 (분할 전엔 헤더의 탭 바를 씀)
+    let tabs = PillTabBar()
+    private var tabStrip: NSView!
+    private var bareTop: NSLayoutConstraint!, tabTop: NSLayoutConstraint!
+    var showsTabs = false {
+        didSet {
+            tabStrip.isHidden = !showsTabs
+            NSLayoutConstraint.deactivate([showsTabs ? bareTop : tabTop])
+            NSLayoutConstraint.activate([showsTabs ? tabTop : bareTop])
+        }
+    }
 
     init() {
         super.init(frame: .zero)
@@ -304,7 +325,20 @@ final class EditorPane: NSView {
         imageScroll.backgroundColor = Theme.bg
         imageScroll.automaticallyAdjustsContentInsets = false
         previewView.setValue(false, forKey: "drawsBackground") // 로딩 중 흰 화면 깜빡임 방지
-        for v in [textScroll, pdfView, imageScroll, previewView] as [NSView] { v.isHidden = v !== textScroll; pin(v) }
+        let content = NSView()
+        for v in [textScroll, pdfView, imageScroll, previewView] as [NSView] { v.isHidden = v !== textScroll; content.pin(v) }
+        let holder = NSView()
+        holder.pin(tabs, insets: .init(top: 4, left: 8, bottom: 4, right: 8))
+        tabStrip = column([holder, hairline()])
+        tabStrip.isHidden = true
+        for v in [tabStrip!, content] { v.translatesAutoresizingMaskIntoConstraints = false; addSubview(v) }
+        NSLayoutConstraint.activate([
+            tabStrip.topAnchor.constraint(equalTo: topAnchor),
+            content.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ] + [tabStrip!, content].flatMap { [$0.leadingAnchor.constraint(equalTo: leadingAnchor), $0.trailingAnchor.constraint(equalTo: trailingAnchor)] })
+        bareTop = content.topAnchor.constraint(equalTo: topAnchor)
+        tabTop = content.topAnchor.constraint(equalTo: tabStrip.bottomAnchor)
+        bareTop.isActive = true
         ring.attach(to: self)
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -348,12 +382,15 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
     let sidebar: Sidebar
     let terminal = TerminalArea()
     let editorTabs = PillTabBar()
-    // 에디터 분할 (⌘\): 탭 바는 하나, 칸(최대 2)마다 탭 하나씩 보여줌. 탭 클릭 = 활성 칸에 표시
+    // 에디터 분할: 탭을 끌어 칸의 가장자리에 놓거나 탭 우클릭 메뉴로. 칸(최대 4)마다 탭 따로.
+    // editorSplit(루트) 안에 칸 또는 2개짜리 ThinSplit 이 중첩 (터미널 분할과 같은 구조). panes = 화면 순서
     private var panes: [EditorPane] = []
     private var active = 0
     private let editorSplit = ThinSplit()
+    private let editorBody = NSView(), dropOverlay = NSView()
     private var pane: EditorPane { panes[active] }
-    var isSplit: Bool { panes.count == 2 }
+    var isSplit: Bool { panes.count > 1 }
+    private let maxPanes = 4
     private var textView: EditorView { pane.textView }
     private var textScroll: NSScrollView { pane.textScroll }
     private var pdfView: PDFView { pane.pdfView }
@@ -365,11 +402,15 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
     var editorText: EditorView { textView }
     var lineRulerWidth: CGFloat { rulers.first?.ruleThickness ?? 0 }
     var paneDocNames: [String] { panes.map { $0.doc?.url.lastPathComponent ?? "-" } }
+    var debugEditorBody: NSView { editorBody }
+    var paneTabNames: [[String]] { panes.map { $0.docs.map(\.url.lastPathComponent) } }
     var paneTexts: [String] { panes.map(\.shownText) }
     var dateText: String? { pane.textView.dateText }
     var activePane: Int { active }
+    var editorSplitVertical: Bool { (editorSplit.subviews.first as? NSSplitView)?.isVertical ?? true }
+    func debugActivate(_ i: Int) { activate(panes[i]) }
     /// 재실행 시 복원할 분할 상태 (창이 뜬 뒤 restoreLayout 에서 적용)
-    private var pendingSplit: (paths: [String], active: Int, vertical: Bool)?
+    private var pendingLayout: (node: PaneNode, active: Int)?
     private let syntaxPopup = NSPopUpButton()
     private let zoomLabel = NSButton(title: "100%", target: nil, action: nil)
     private var zoomBox: NSStackView!
@@ -382,7 +423,8 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
     private var headerRight: NSView!
     /// 에디터를 숨기면 같이 숨기는 상단 항목 (메모 탭, +, 미리보기, 분할, 문법)
     private var editorOnlyHeader: [NSView] = []
-    private(set) var docs: [Doc] = []
+    /// 활성 칸의 탭들
+    private(set) var docs: [Doc] { get { pane.docs } set { pane.docs = newValue } }
     /// 활성 칸에 보이는 탭 번호 (-1 = 없음)
     private var cur: Int { pane.doc.flatMap { d in docs.firstIndex { $0 === d } } ?? -1 }
     private var state = AppState.load()
@@ -449,10 +491,7 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
         sidebar.onRenamed = { [weak self] in self?.renamed($0, $1) }
         sidebar.onChangeRoot = { [weak self] in self?.changeNotesDir() }
         sidebar.onOpenTerminal = { [weak self] in self?.setTerminal(true, newTabAt: $0.path) }
-        editorTabs.menuFor = { [weak self] in self?.tabMenu($0) }
-        // 탭 더블클릭 = 파일 이름 변경 (확장자는 그대로, 이름 부분만 편집)
-        editorTabs.editText = { [weak self] i in self?.docs[safe: i]?.url.deletingPathExtension().lastPathComponent ?? "" }
-        editorTabs.onRename = { [weak self] i, name in self?.renameDoc(i, to: name) }
+        configureTabs(editorTabs) { [weak self] in self?.panes.first }
         sidebar.onFoldersChanged = { [weak self] in
             guard let self else { return }
             state.extraFolders = sidebar.folders.dropFirst().map(\.path)
@@ -471,9 +510,7 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
         }
         window.onMouseDown = { [weak self] in self?.focusArea(clicked: $0) }
         window.onCtrlTab = { [weak self] in $0 > 0 ? self?.nextTab() : self?.prevTab() } // ⌘⇧] / ⌘⇧[ 와 같은 라우팅
-        if let pt = state.paneTabs, pt.count == 2 {
-            pendingSplit = (pt, state.activePane ?? 0, state.splitVertical ?? true)
-        }
+        if let l = state.editorLayout, l.children != nil { pendingLayout = (l, state.activePane ?? 0) }
 
         for p in state.tabs where fm.fileExists(atPath: p) { open(URL(fileURLWithPath: p), select: false) }
         if docs.isEmpty { showEmpty() } else { select(min(max(state.selected, 0), docs.count - 1)) }
@@ -525,29 +562,30 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
         if state.sidebar { setSidebar(true) }
         if state.terminal { setTerminal(true) }
         if state.editorHidden == true { setEditor(false) }
-        if let ps = pendingSplit {
-            pendingSplit = nil
-            let idx = ps.paths.map { p in docs.firstIndex { $0.url.path == p } }
-            if let a = idx[0], let b = idx[1] {
-                active = 0
-                select(a)
-                splitEditor(vertical: ps.vertical)
-                select(b)
-                if ps.active == 0 { window.makeFirstResponder(panes[0].focusTarget) }
+        if let l = pendingLayout {
+            if !docs.isEmpty {
+                build(l.node, in: panes[0])
+                if let p = panes[safe: l.active] { activate(p) }
             }
+            pendingLayout = nil
+            persist()
         }
     }
 
     func persist() {
-        docs.forEach { $0.save() }
+        panes.forEach { $0.docs.forEach { $0.save() } }
         // 집중 모드 중 종료해도 다음 실행은 켜기 전 레이아웃으로
         if let f = focusMode { state.sidebar = f.sidebar; state.editorHidden = !f.editor }
-        state.tabs = docs.map(\.url.path)
-        state.selected = cur
-        if pendingSplit == nil {
-            state.paneTabs = isSplit ? panes.map { $0.doc?.url.path ?? "" } : nil
+        func sel(_ p: EditorPane) -> Int { p.doc.flatMap { d in p.docs.firstIndex { $0 === d } } ?? 0 }
+        state.tabs = panes[0].docs.map(\.url.path)
+        state.selected = sel(panes[0])
+        func node(_ v: NSView) -> PaneNode {
+            if let p = v as? EditorPane { return PaneNode(tabs: p.docs.map(\.url.path), selected: sel(p)) }
+            return PaneNode(vertical: (v as? NSSplitView)?.isVertical, children: v.subviews.map(node))
+        }
+        if pendingLayout == nil {
+            state.editorLayout = isSplit ? editorSplit.subviews.first.map(node) : nil
             state.activePane = active
-            state.splitVertical = editorSplit.isVertical
         }
         state.save()
     }
@@ -585,8 +623,14 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
         emptyCol.centerXAnchor.constraint(equalTo: emptyView.centerXAnchor).isActive = true
         emptyCol.centerYAnchor.constraint(equalTo: emptyView.centerYAnchor).isActive = true
         emptyView.isHidden = true
-        let body = NSView()
+        let body = editorBody
         for v in [editorSplit, emptyView] as [NSView] { body.pin(v) }
+        dropOverlay.wantsLayer = true
+        dropOverlay.layer?.backgroundColor = Theme.accent.withAlphaComponent(0.12).cgColor
+        dropOverlay.layer?.borderColor = Theme.accent.withAlphaComponent(0.6).cgColor
+        dropOverlay.layer?.borderWidth = 1
+        dropOverlay.isHidden = true
+        body.addSubview(dropOverlay) // 맨 위
         body.setContentHuggingPriority(.init(1), for: .vertical)
         body.setContentCompressionResistancePriority(.init(1), for: .vertical)
 
@@ -610,11 +654,6 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
         editorPane = column([body, hairline(), status])
 
         // 헤더: [신호등 자리][사이드바][에디터 탭들][문법 선택][터미널]
-        // ⌥클릭 = 다른 쪽 칸에 열기 (분할 안 돼 있으면 분할)
-        editorTabs.onSelect = { [weak self] i in
-            if NSEvent.modifierFlags.contains(.option) { self?.openInOther(i) } else { self?.select(i) }
-        }
-        editorTabs.onClose = { [weak self] in self?.close($0) }
         syntaxPopup.addItems(withTitles: Syntax.all.map(\.name))
         syntaxPopup.isBordered = false
         syntaxPopup.font = Theme.ui(12, 6)
@@ -630,11 +669,10 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
         // 메모 탭은 에디터 왼쪽 끝(사이드바 오른쪽)에 맞춰 시작 → alignTabs()
         let header = HeaderView()
         let sidebarBtn = IconButton("sidebar.left", "사이드바 (⌘B)", self, #selector(toggleSidebar))
-        let splitBtn = IconButton("rectangle.split.2x1", "에디터 분할 (⌘\\)", self, #selector(toggleEditorSplit))
-        let right = NSStackView(views: [previewBtn, splitBtn, syntaxBox,
+        let right = NSStackView(views: [previewBtn, syntaxBox,
                                         IconButton("doc.text", "에디터 (⌘⇧E)", self, #selector(toggleEditor)),
                                         IconButton("terminal", "터미널 (⌘⇧T)", self, #selector(toggleTerminal))])
-        editorOnlyHeader = [editorTabs, newBtn, previewBtn, splitBtn, syntaxBox]
+        editorOnlyHeader = [editorTabs, newBtn, previewBtn, syntaxBox]
         right.spacing = 4
         right.setCustomSpacing(8, after: syntaxBox)
         headerRight = right
@@ -697,6 +735,7 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
 
     private func makePane() -> EditorPane {
         let p = EditorPane()
+        configureTabs(p.tabs) { [weak p] in p }
         p.ruler = setupEditor(p.textView, p.textScroll)
         p.textView.onExternalDrop = { [weak self] in self?.importExternal($0) }
         p.previewView.navigationDelegate = self
@@ -739,21 +778,55 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
         return ruler
     }
 
-    /// 분할 중이면 화면에 떠 있는 탭에 ◧(왼쪽/위) ◨(오른쪽/아래) 표시
-    var tabTitles: [String] {
-        docs.map { d in
-            var t = d.url.lastPathComponent
-            if isSplit {
-                if panes[0].doc === d { t += "  ◧" }
-                if panes[1].doc === d { t += "  ◨" }
+    /// 메모 탭 바 공통 설정. owner = 이 바가 보여주는 칸 (탭을 누르면 그 칸이 활성)
+    private func configureTabs(_ bar: PillTabBar, _ owner: @escaping () -> EditorPane?) {
+        func on(_ f: @escaping (MainController, Int) -> Void) -> (Int) -> Void {
+            { [weak self] i in
+                guard let self, let p = owner() else { return }
+                activate(p)
+                f(self, i)
             }
-            return t
+        }
+        bar.onSelect = on { $0.select($1) }
+        bar.onClose = on { $0.close($1) }
+        bar.menuFor = { [weak self] i in
+            guard let self, let p = owner() else { return nil }
+            activate(p)
+            return tabMenu(i)
+        }
+        // 탭 더블클릭 = 파일 이름 변경 (확장자는 그대로, 이름 부분만 편집)
+        bar.editText = { i in owner()?.docs[safe: i]?.url.deletingPathExtension().lastPathComponent ?? "" }
+        bar.onRename = { [weak self] i, name in
+            guard let self, let p = owner() else { return }
+            activate(p)
+            renameDoc(i, to: name)
+        }
+        bar.onDragTab = { [weak self] i, pt, done in
+            guard let self, let p = owner() else { return }
+            tabDragged(from: p, i, pt, done)
         }
     }
 
+    /// 칸 p 를 활성으로 (포커스도 그 칸으로)
+    private func activate(_ p: EditorPane) {
+        guard let a = panes.firstIndex(of: p), a != active else { return }
+        active = a
+        if p.doc != nil { window.makeFirstResponder(p.focusTarget) }
+        refreshActive()
+    }
+
+    /// 지금 활성 칸의 탭 바 (분할 전 = 헤더, 분할 중 = 칸 위)
+    private var activeTabBar: PillTabBar { isSplit ? pane.tabs : editorTabs }
+
     private func reloadTabs() {
-        let other = isSplit ? panes[1 - active].doc.flatMap { o in docs.firstIndex { $0 === o } } : nil
-        editorTabs.set(zip(tabTitles, docs).map { ($0, $1.url.path) }, selected: cur, secondary: other)
+        func items(_ p: EditorPane) -> [(title: String, tip: String)] { p.docs.map { ($0.url.lastPathComponent, $0.url.path) } }
+        func sel(_ p: EditorPane) -> Int { p.doc.flatMap { d in p.docs.firstIndex { $0 === d } } ?? -1 }
+        if isSplit {
+            editorTabs.set([], selected: -1)
+            for p in panes { p.tabs.set(items(p), selected: sel(p)) }
+        } else {
+            editorTabs.set(items(panes[0]), selected: sel(panes[0]))
+        }
     }
 
     /// dates: 수정 일시(파일 조회)까지 갱신. 선택 변경·타이핑 중엔 생략 (저장 후에 갱신)
@@ -798,8 +871,15 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
 
     /// 기본은 항상 편집기. preview 는 미리보기 안의 링크로 연 문서만 (미리보기 상태는 저장하지 않음)
     func open(_ url: URL, select sel: Bool = true, preview: Bool = false) {
-        if let i = docs.firstIndex(where: { $0.url.standardizedFileURL == url.standardizedFileURL }) {
+        let same = { (d: Doc) in d.url.standardizedFileURL == url.standardizedFileURL }
+        if let i = docs.firstIndex(where: same) {
             if sel { select(i) }
+            return
+        }
+        // 다른 칸에 열려 있으면 같은 문서를 공유 (한쪽에서 고치면 다른 쪽도 반영)
+        if let d = panes.lazy.flatMap(\.docs).first(where: same) {
+            docs.append(d)
+            if sel { select(docs.count - 1) }
             return
         }
         // 텍스트·PDF·이미지가 아니면 (pptx 등) Finder 처럼 기본 앱으로
@@ -872,57 +952,107 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
         persist()
     }
 
-    // MARK: 에디터 분할
+    // MARK: 에디터 분할 — 탭 드래그 / 탭 우클릭 (칸 최대 4, 칸마다 탭 따로)
 
-    @objc func toggleEditorSplit() { isSplit ? mergeSplit() : splitEditor(vertical: true) } // 분할은 항상 좌우로 시작
+    private enum Side { case left, right, top, bottom }
 
-    /// 분할: 새 칸에 지금 파일을 그대로 (같은 파일 두 화면). 이후 탭 클릭은 활성 칸으로
-    private func splitEditor(vertical: Bool) {
-        guard let d = doc, !isSplit else { NSSound.beep(); return }
-        let p = makePane()
-        editorSplit.isVertical = vertical
-        panes.append(p)
-        editorSplit.addSubview(p)
+    private func leaves(_ v: NSView) -> [EditorPane] { (v as? EditorPane).map { [$0] } ?? v.subviews.flatMap(leaves) }
+
+    /// 분할 구조가 바뀐 뒤: 화면 순서로 칸 목록 갱신, keep 을 활성 칸으로
+    private func relist(_ keep: EditorPane) {
+        panes = leaves(editorSplit)
+        active = panes.firstIndex(of: keep) ?? 0
+        panes.forEach { $0.showsTabs = panes.count > 1 }
+    }
+
+    /// 칸 p 를 [p | 새 칸] 2개짜리 분할로 바꿈. 새 칸(빈 칸)을 돌려줌
+    private func splitPane(_ p: EditorPane, _ side: Side) -> EditorPane {
+        let keep = pane, n = makePane(), sp = ThinSplit()
+        let vertical = side == .left || side == .right
+        sp.isVertical = vertical
+        sp.frame = p.frame
+        p.superview?.replaceSubview(p, with: sp)
+        for v in side == .left || side == .top ? [n, p] : [p, n] { sp.addSubview(v) }
+        sp.adjustSubviews()
+        sp.setPosition((vertical ? sp.bounds.width : sp.bounds.height) / 2, ofDividerAt: 0)
+        relist(keep)
+        return n
+    }
+
+    /// 탭이 다 빠진 칸 닫기: 그 분할은 남은 쪽으로 대체
+    private func removePane(_ p: EditorPane) {
+        guard isSplit, let sp = p.superview as? NSSplitView, sp !== editorSplit else { return }
+        let wasActive = p === pane, keep = pane
+        p.attach(NSTextStorage()) // 안 보이는 뷰가 계속 레이아웃하지 않도록
+        p.removeFromSuperview()
+        guard let other = sp.subviews.first else { return }
+        other.removeFromSuperview()
+        other.frame = sp.frame
+        sp.superview?.replaceSubview(sp, with: other)
         editorSplit.adjustSubviews()
-        editorSplit.setPosition((vertical ? editorSplit.bounds.width : editorSplit.bounds.height) / 2, ofDividerAt: 0)
-        show(d, in: p)
-        active = 1
-        refreshActive()
-        window.makeFirstResponder(p.focusTarget)
+        relist(wasActive ? leaves(other)[0] : keep)
     }
 
-    /// 분할 닫기: 활성 칸만 남김
-    private func mergeSplit() {
-        guard isSplit else { return }
-        dropOtherPane()
-        refreshActive()
-        if !terminalFocused, !sidebarFocused { window.makeFirstResponder(editorFocusTarget) }
+    /// 탭 d 를 src 칸에서 dst 칸으로 옮김. copy = 원래 칸에도 남김. src 가 비면 그 칸은 닫힘
+    private func moveTab(_ d: Doc, from src: EditorPane, to dst: EditorPane, copy: Bool) {
+        if !copy, let i = src.docs.firstIndex(where: { $0 === d }) {
+            src.docs.remove(at: i)
+            if src.docs.isEmpty { removePane(src) }
+            else if src.doc === d { show(src.docs[min(i, src.docs.count - 1)], in: src) }
+        }
+        guard let a = panes.firstIndex(of: dst) else { return }
+        active = a
+        if !dst.docs.contains(where: { $0 === d }) { dst.docs.append(d) }
+        select(dst.docs.firstIndex { $0 === d }!)
+    }
+    func debugMoveTab(_ i: Int, from: Int, to: Int) { moveTab(panes[from].docs[i], from: panes[from], to: panes[to], copy: false) }
+
+    /// 탭 우클릭 > 오른쪽에서 보기 / 아래에서 보기: 지금 칸을 나눠 그 탭을 새 칸으로. 탭이 하나뿐이면 양쪽에 같은 파일
+    func openSplit(_ i: Int, vertical: Bool) {
+        guard let d = docs[safe: i], panes.count < maxPanes else { NSSound.beep(); return }
+        let src = pane
+        moveTab(d, from: src, to: splitPane(src, vertical ? .right : .bottom), copy: src.docs.count == 1)
     }
 
-    private func dropOtherPane() {
-        guard isSplit else { return }
-        let drop = panes[1 - active]
-        if let d = drop.doc, d.media == nil, !d.preview, drop.textView.window != nil, d !== pane.doc { d.sel = drop.textView.selectedRange() }
-        drop.attach(NSTextStorage()) // 안 보이는 뷰가 계속 레이아웃하지 않도록
-        drop.removeFromSuperview()
-        panes = [pane]
-        active = 0
+    /// 탭 드래그. 칸의 가장자리(30%) = 그 쪽으로 분할, 다른 칸 가운데·탭 줄 = 그 칸으로 이동.
+    /// 칸의 마지막 탭을 옮기면 그 칸은 닫힘. 놓일 자리는 민트로 표시
+    private func tabDragged(from src: EditorPane, _ i: Int, _ pt: NSPoint, _ done: Bool) {
+        var zone: NSRect?, act: (() -> Void)?
+        if !editorSplit.isHidden, let d = src.docs[safe: i],
+           let dst = panes.first(where: { $0.bounds.contains($0.convert(pt, from: nil)) }) {
+            let b = dst.bounds, q = dst.convert(pt, from: nil)
+            let rx = q.x / b.width, ry = q.y / b.height  // ry: 아래 0 → 위 1
+            let inTabs = dst.showsTabs && q.y > b.height - 37
+            let side = [(Side.left, rx), (.right, 1 - rx), (.bottom, ry), (.top, 1 - ry)].min { $0.1 < $1.1 }!
+            if !inTabs, side.1 < 0.3, panes.count < maxPanes {
+                switch side.0 {
+                case .left: zone = NSRect(x: 0, y: 0, width: b.width / 2, height: b.height)
+                case .right: zone = NSRect(x: b.midX, y: 0, width: b.width / 2, height: b.height)
+                case .bottom: zone = NSRect(x: 0, y: 0, width: b.width, height: b.height / 2)
+                case .top: zone = NSRect(x: 0, y: b.midY, width: b.width, height: b.height / 2)
+                }
+                act = { [unowned self] in moveTab(d, from: src, to: splitPane(dst, side.0), copy: dst === src && src.docs.count == 1) }
+            } else if dst !== src {
+                zone = b
+                act = { [unowned self] in moveTab(d, from: src, to: dst, copy: false) }
+            }
+            zone = zone.map { editorBody.convert($0, from: dst) }
+        }
+        dropOverlay.isHidden = done || zone == nil
+        if let zone { dropOverlay.frame = zone }
+        if done { act?() }
     }
 
-    /// 분할 방향 전환 (좌우 ↔ 위아래)
-    @objc func rotateEditorSplit() {
-        guard isSplit else { NSSound.beep(); return }
-        editorSplit.isVertical.toggle()
-        editorSplit.adjustSubviews()
-        editorSplit.setPosition((editorSplit.isVertical ? editorSplit.bounds.width : editorSplit.bounds.height) / 2, ofDividerAt: 0)
-        persist()
-    }
-
-    /// 탭을 다른 쪽 칸에 표시 (분할 안 돼 있으면 분할부터)
-    func openInOther(_ i: Int) {
-        guard docs.indices.contains(i) else { return }
-        if isSplit { active = 1 - active } else { splitEditor(vertical: true) }
-        select(i)
+    /// 저장된 분할 트리 복원. p 에는 이미 n 의 첫 칸 탭이 열려 있음
+    private func build(_ n: PaneNode, in p: EditorPane) {
+        guard let kids = n.children, kids.count == 2, panes.count < maxPanes else { return }
+        let q = splitPane(p, n.vertical == false ? .bottom : .right)
+        active = panes.firstIndex(of: q)!
+        let leaf = kids[1].firstLeaf
+        for path in leaf.tabs ?? [] where FileManager.default.fileExists(atPath: path) { open(URL(fileURLWithPath: path), select: false) }
+        if q.docs.isEmpty { removePane(q) } else { select(min(max(leaf.selected ?? 0, 0), q.docs.count - 1)) }
+        build(kids[0], in: p)
+        if panes.contains(q) { build(kids[1], in: q) }
     }
 
     /// 앱 밖에서 가져온 파일/폴더: 폴더는 탐색기 새 탭, 파일은 그 폴더를 탭으로 추가하고 메모 탭에서 열기
@@ -941,7 +1071,7 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
     /// 탐색기에서 이름이 바뀐 파일/폴더 → 열린 탭 경로 갱신
     private func renamed(_ old: URL, _ new: URL) {
         let o = old.standardizedFileURL.path
-        for d in docs {
+        for d in panes.flatMap(\.docs) {
             let p = d.url.standardizedFileURL.path
             if p == o { d.url = new }
             else if p.hasPrefix(o + "/") { d.url = URL(fileURLWithPath: new.path + p.dropFirst(o.count)) }
@@ -997,9 +1127,12 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
         m.addItem(ClosureMenuItem("이름 변경") { [weak self] in
             guard let self, docs.indices.contains(i) else { return }
             if i != cur { select(i) }
-            editorTabs.beginEdit(i)
+            activeTabBar.beginEdit(i)
         })
-        m.addItem(ClosureMenuItem(isSplit ? "다른 쪽 칸에 열기 (⌥클릭)" : "오른쪽에 분할해서 열기 (⌥클릭)") { [weak self] in self?.openInOther(i) })
+        if panes.count < maxPanes {
+            m.addItem(ClosureMenuItem("오른쪽에서 보기") { [weak self] in self?.openSplit(i, vertical: true) })
+            m.addItem(ClosureMenuItem("아래에서 보기") { [weak self] in self?.openSplit(i, vertical: false) })
+        }
         m.addItem(.separator())
         for (t, s) in [("닫기", #selector(menuCloseTab(_:))), ("다른 탭 모두 닫기", #selector(menuCloseOthers(_:))),
                        ("", nil), ("경로 복사", #selector(menuCopyTabPath(_:))), ("Finder 에서 보기", #selector(menuTabFinder(_:))),
@@ -1033,25 +1166,31 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
     /// 휴지통으로 가는 파일(또는 그 폴더 안 파일)의 탭을 닫음
     private func closeTabs(under urls: [URL]) {
         let paths = urls.map(\.standardizedFileURL.path)
-        for i in docs.indices.reversed() {
-            let p = docs[i].url.standardizedFileURL.path
-            if paths.contains(where: { p == $0 || p.hasPrefix($0 + "/") }) { close(i, deleteEmpty: false) }
+        let hit = { (d: Doc) in
+            let p = d.url.standardizedFileURL.path
+            return paths.contains { p == $0 || p.hasPrefix($0 + "/") }
+        }
+        for p in panes {
+            while let i = p.docs.lastIndex(where: hit), let a = panes.firstIndex(of: p) {
+                active = a
+                close(i, deleteEmpty: false)
+            }
         }
     }
 
     private func close(_ i: Int, deleteEmpty: Bool = true) {
         let d = docs[i]
         d.save()
+        let elsewhere = panes.contains { $0 !== pane && $0.docs.contains { $0 === d } }
         // 기본 폴더의 빈 메모는 흔적 남기지 않고 삭제
-        if deleteEmpty, d.media == nil, d.storage.length == 0, d.url.deletingLastPathComponent().standardizedFileURL == notesDir.standardizedFileURL {
+        if deleteEmpty, !elsewhere, d.media == nil, d.storage.length == 0, d.url.deletingLastPathComponent().standardizedFileURL == notesDir.standardizedFileURL {
             try? FileManager.default.removeItem(at: d.url)
         }
         let wasCurrent = pane.doc === d
         docs.remove(at: i)
-        if docs.isEmpty { showEmpty(); sidebar.refresh(); return }
-        // 이 탭을 보여주던 칸은 옆 탭으로
-        let next = docs[min(i, docs.count - 1)]
-        for p in panes where p.doc === d { show(next, in: p) }
+        if docs.isEmpty, !isSplit { showEmpty(); sidebar.refresh(); return }
+        if docs.isEmpty { removePane(pane) }   // 분할 칸의 마지막 탭 → 칸 닫기
+        else if wasCurrent { show(docs[min(i, docs.count - 1)], in: pane) } // 옆 탭으로
         refreshActive()
         if wasCurrent, !terminalFocused, !sidebarFocused { window.makeFirstResponder(editorFocusTarget) }
         sidebar.refresh()
@@ -1059,7 +1198,6 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
 
     /// 탭이 하나도 없을 때: 가운데 + 버튼만 (누르거나 ⌘T 로 새 메모)
     private func showEmpty() {
-        dropOtherPane()
         pane.doc = nil
         pane.attach(NSTextStorage())
         editorSplit.isHidden = true

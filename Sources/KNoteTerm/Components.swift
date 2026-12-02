@@ -79,6 +79,8 @@ final class PillTab: NSView, NSTextFieldDelegate {
     var onClose: (() -> Void)?
     var onDoubleClick: (() -> Void)?
     var contextMenu: (() -> NSMenu?)?
+    /// 탭 드래그: (창 좌표, 끝났는지). 있으면 클릭은 마우스를 뗄 때 처리
+    var onDrag: ((NSPoint, Bool) -> Void)?
     private let selected: Bool
     private let close: IconButton?
     private var titleLabel: NSTextField!
@@ -89,7 +91,7 @@ final class PillTab: NSView, NSTextFieldDelegate {
     /// 글자 수 제한으로 잘린 탭이면 전체 이름 (호버 시 펼침)
     private var fullTitle: String?, shortTitle = ""
 
-    init(_ title: String, tip: String, selected: Bool, closable: Bool, icon: NSImage? = nil, maxChars: Int? = nil, secondary: Bool = false) {
+    init(_ title: String, tip: String, selected: Bool, closable: Bool, icon: NSImage? = nil, maxChars: Int? = nil) {
         self.selected = selected
         close = closable ? IconButton("xmark", "닫기", nil, #selector(NSText.cut(_:)), size: 16, point: 8) : nil
         super.init(frame: .zero)
@@ -128,11 +130,6 @@ final class PillTab: NSView, NSTextFieldDelegate {
             layer?.shadowOpacity = 0.35
             layer?.shadowRadius = 3
             layer?.shadowOffset = CGSize(width: 0, height: -1)
-        } else if secondary {
-            // 분할된 다른 쪽 패널에 떠 있는 탭: 옅은 민트 테두리만
-            layer?.borderWidth = 1
-            layer?.borderColor = Theme.accent.withAlphaComponent(0.35).cgColor
-            l.textColor = Theme.fg
         }
     }
     private let grad = CAGradientLayer()
@@ -147,8 +144,30 @@ final class PillTab: NSView, NSTextFieldDelegate {
 
     @objc private func closeTapped() { onClose?() }
     override func menu(for event: NSEvent) -> NSMenu? { contextMenu?() }
+    // 타이틀바 안에서는 창 서버가 드래그를 창 이동으로 처리 → 탭 영역은 버튼처럼 창 이동에서 제외
+    // (AppKit 비공개 메서드 재정의. NSControl 이 같은 방식으로 자기 영역을 제외함)
+    @objc func _opaqueRectForWindowMoveWhenInTitlebar() -> NSRect { bounds }
+    // 탭 안 글자를 눌러도 탭이 받도록 (AppWindow 가 헤더 탭 드래그를 직접 전달할 때 필요)
+    override func hitTest(_ p: NSPoint) -> NSView? {
+        guard let v = super.hitTest(p) else { return nil }
+        if let close, v.isDescendant(of: close) { return v }
+        if titleLabel.isEditable, v.isDescendant(of: titleLabel) || v is NSText { return v }
+        return self
+    }
     override func mouseDown(with e: NSEvent) {
-        if e.clickCount == 2, onDoubleClick != nil { onDoubleClick?() } else { onClick?() }
+        if e.clickCount == 2, onDoubleClick != nil { onDoubleClick?(); return }
+        guard let onDrag, let w = window else { onClick?(); return }
+        let start = e.locationInWindow
+        var dragging = false
+        while let ev = w.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            let p = ev.locationInWindow
+            if !dragging, hypot(p.x - start.x, p.y - start.y) > 6 { dragging = true; NSCursor.closedHand.push() }
+            if ev.type == .leftMouseUp {
+                if dragging { NSCursor.pop(); onDrag(p, true) } else { onClick?() }
+                return
+            }
+            if dragging { onDrag(p, false) }
+        }
     }
 
     /// 탭 이름을 그 자리에서 편집. Enter/포커스 이동 = 확정, Esc = 취소
@@ -217,6 +236,8 @@ final class PillTabBar: NSView {
     /// 이름 편집이 없는 바에서 더블클릭 동작
     var onDoubleClick: ((Int) -> Void)?
     var iconFor: ((Int) -> NSImage?)?
+    /// 탭 드래그 (탭 번호, 창 좌표, 끝났는지)
+    var onDragTab: ((Int, NSPoint, Bool) -> Void)?
     var maxChars: Int?
     private let stack = NSStackView()
     private let scroll = NSScrollView()
@@ -245,14 +266,14 @@ final class PillTabBar: NSView {
     override var intrinsicContentSize: NSSize { NSSize(width: stack.fittingSize.width, height: 28) }
     required init?(coder: NSCoder) { fatalError() }
 
-    func set(_ items: [(title: String, tip: String)], selected: Int, secondary: Int? = nil) {
+    func set(_ items: [(title: String, tip: String)], selected: Int) {
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         for (i, it) in items.enumerated() {
-            let t = PillTab(it.title, tip: it.tip, selected: i == selected, closable: isClosable(i), icon: iconFor?(i), maxChars: maxChars,
-                            secondary: i == secondary && i != selected)
+            let t = PillTab(it.title, tip: it.tip, selected: i == selected, closable: isClosable(i), icon: iconFor?(i), maxChars: maxChars)
             t.onClick = { [weak self] in self?.onSelect?(i) }
             t.onClose = { [weak self] in self?.onClose?(i) }
             t.contextMenu = { [weak self] in self?.menuFor?(i) }
+            if let d = onDragTab { t.onDrag = { d(i, $0, $1) } }
             if editText != nil { t.onDoubleClick = { [weak self] in self?.beginEdit(i) } }
             else if onDoubleClick != nil { t.onDoubleClick = { [weak self] in self?.onDoubleClick?(i) } }
             stack.addArrangedSubview(t)
@@ -264,6 +285,8 @@ final class PillTabBar: NSView {
             v.scrollToVisible(v.bounds)
         }
     }
+
+    func debugTabView(_ i: Int) -> NSView? { stack.arrangedSubviews[safe: i] }
 
     func beginEdit(_ i: Int) {
         guard let text = editText?(i), let t = stack.arrangedSubviews[safe: i] as? PillTab else { return }
@@ -323,6 +346,13 @@ final class AppWindow: NSWindow {
     var onMouseDown: ((NSView) -> Void)?
     override func sendEvent(_ e: NSEvent) {
         let hit = e.type == .leftMouseDown || e.type == .rightMouseDown ? contentView?.superview?.hitTest(e.locationInWindow) : nil
+        // 타이틀바 영역(헤더)은 AppKit 이 창 이동용으로 마우스를 먼저 가져가서 탭 드래그가 안 됨 → 탭에 직접 전달
+        if e.type == .leftMouseDown, let t = hit as? PillTab, t.onDrag != nil {
+            if !isKeyWindow { makeKey() }
+            t.mouseDown(with: e)
+            onMouseDown?(t)
+            return
+        }
         super.sendEvent(e)
         if let hit { onMouseDown?(hit) }
     }
