@@ -1,6 +1,6 @@
 import AppKit
 
-/// 다크 고정. 색감은 CotEditor "Anura (Dark)" (배경 #1F1F1F, 글자 #E5E5E5), 포인트는 DESIGN.md 민트.
+/// 다크 고정. 색감은 CotEditor "Anura (Dark)" (배경 #1F1F1F, 글자 #E5E5E5), 포인트는 docs/DESIGN.md 민트.
 enum Theme {
     static func rgb(_ h: UInt32, _ a: CGFloat = 1) -> NSColor {
         NSColor(srgbRed: CGFloat((h >> 16) & 0xFF) / 255, green: CGFloat((h >> 8) & 0xFF) / 255, blue: CGFloat(h & 0xFF) / 255, alpha: a)

@@ -17,6 +17,7 @@ rm -rf $APP && mkdir -p $APP/Contents/MacOS
 cp .build/release/KNoteTerm $APP/Contents/MacOS/
 mkdir -p $APP/Contents/Resources && cp -R Resources/Fonts $APP/Contents/Resources/
 cp Resources/AppIcon.icns $APP/Contents/Resources/
+cp LICENSE docs/THIRD_PARTY_NOTICES.md $APP/Contents/Resources/   # 라이선스 고지
 cp -R Resources/FileIcons $APP/Contents/Resources/   # 탐색기 아이콘 (Material Icon Theme, MIT)
 # Ghostty 런타임 리소스: terminfo(xterm-ghostty) + 셸 통합(제목·작업폴더). 테마 폴더(3MB)는 생략
 mkdir -p $APP/Contents/Resources/ghostty

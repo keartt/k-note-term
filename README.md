@@ -164,9 +164,13 @@ open /Applications/KNoteTerm.app
 ### 디자인
 - **다크 테마**, 색감은 CotEditor **Anura (Dark)**: 에디터 #1F1F1F, 사이드바·터미널 헤더 #262626, 글자 #E5E5E5, 현재 줄 강조, 하이라이트 색(키워드 #4D92AB, 문자열 #90AD65, 주석 #808080, 숫자 #A97DD1).
 - 포인트 = 민트 #72E3AD (커서, 선택 영역, 포커스 영역 윗선).
-- 선택된 탭 = 민트빛 은은한 그라데이션 + 옅은 테두리 (둥근 8px). 포커스 표시 = 나머지 영역을 살짝 어둡게(iTerm/Warp 방식) + 포커스 영역 맨 위 2px 민트 선(오른쪽으로 옅어짐, VS Code 활성 탭 방식). 레이아웃·알약 탭·6px 모서리는 `DESIGN.md` 기준.
+- 선택된 탭 = 민트빛 은은한 그라데이션 + 옅은 테두리 (둥근 8px). 포커스 표시 = 나머지 영역을 살짝 어둡게(iTerm/Warp 방식) + 포커스 영역 맨 위 2px 민트 선(오른쪽으로 옅어짐, VS Code 활성 탭 방식). 레이아웃·알약 탭·6px 모서리는 `docs/DESIGN.md` 기준.
 - 앱 아이콘: 아이콘 전체가 터미널 창 하나, 민트 `>_` 커서를 연필이 쓰는 모양. `swift scripts/make-icon.swift` 로 다시 그릴 수 있음 (PNG 생성 후 iconutil 로 `Resources/AppIcon.icns`).
 - 폰트: UI = Inter, 에디터 = Source Code Pro, 터미널 = D2Coding (모두 앱에 포함, OFL 라이선스 `Resources/Fonts/`).
+
+## 라이선스
+
+MIT (`LICENSE`). 포함한 오픈소스(Ghostty · CotEditor · 글꼴 · 아이콘)의 고지는 `docs/THIRD_PARTY_NOTICES.md` (앱 번들 `Contents/Resources/` 에도 포함).
 
 ## 데이터 위치
 - 메모: 처음 고른 기본 폴더 (기본값 `~/Documents/KNoteTerm/`)
