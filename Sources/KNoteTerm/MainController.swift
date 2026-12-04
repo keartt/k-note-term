@@ -19,6 +19,9 @@ struct AppState: Codable {
     var sidebarWidth: Double?
     var downloadsAdded: Bool?
     var editorLayout: PaneNode?           // 에디터 분할 트리 (분할 안 했으면 nil)
+    var termBookmarks: [TermBookmark]?    // 터미널 폴더 목록
+    var termListVisible: Bool?
+    var termListWidth: Double?
     var activePane: Int?
     var editorHidden: Bool?
 
@@ -402,7 +405,6 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
     var editorText: EditorView { textView }
     var lineRulerWidth: CGFloat { rulers.first?.ruleThickness ?? 0 }
     var paneDocNames: [String] { panes.map { $0.doc?.url.lastPathComponent ?? "-" } }
-    var debugEditorBody: NSView { editorBody }
     var paneTabNames: [[String]] { panes.map { $0.docs.map(\.url.lastPathComponent) } }
     var paneTexts: [String] { panes.map(\.shownText) }
     var dateText: String? { pane.textView.dateText }
@@ -423,6 +425,14 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
     private var headerRight: NSView!
     /// 에디터를 숨기면 같이 숨기는 상단 항목 (메모 탭, +, 미리보기, 분할, 문법)
     private var editorOnlyHeader: [NSView] = []
+    private let termHeaderSlot: NSView = { let v = NSView(); v.isHidden = true; return v }()
+    /// 헤더는 늘 한 줄: 에디터가 숨겨져 있고 창 헤더가 보이면 터미널 헤더를 창 헤더로 올림
+    private func placeTerminalHeader() {
+        let up = !editorVisible && headerVisible
+        termHeaderSlot.isHidden = !up   // 비어 있을 때 에디터 탭 클릭을 가로채지 않게
+        terminal.lendHeader(to: up ? termHeaderSlot : nil)
+    }
+    var editorHeaderVisible: Bool { editorOnlyHeader.contains { !$0.isHidden } }
     /// 활성 칸의 탭들
     private(set) var docs: [Doc] { get { pane.docs } set { pane.docs = newValue } }
     /// 활성 칸에 보이는 탭 번호 (-1 = 없음)
@@ -498,6 +508,12 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
             state.save()
         }
         terminal.onEmpty = { [weak self] in self?.setTerminal(false) }
+        terminal.list.items = (state.termBookmarks ?? []).filter { $0.isCommand || !$0.path.isEmpty }   // 예전 SSH 항목은 경로가 비어 있음
+        terminal.list.onChange = { [weak self] in self?.state.termBookmarks = $0; self?.state.save() }
+        if let w = state.termListWidth { terminal.listWidth = CGFloat(w) }
+        terminal.onListResize = { [weak self] in self?.state.termListWidth = Double($0) } // 탐색기 너비처럼 종료 때 저장
+        terminal.setList(state.termListVisible == true)
+        terminal.onListToggle = { [weak self] in self?.state.termListVisible = $0; self?.state.save() }
         window.onResponderChange = { [weak self] r in
             guard let self else { return }
             terminal.noteFocus(r)
@@ -651,7 +667,7 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
         status.edgeInsets = NSEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
         _ = fixed(status, h: 28)
 
-        editorPane = column([body, hairline(), status])
+        editorPane = column([editorTopSlot, body, hairline(), status])
 
         // 헤더: [신호등 자리][사이드바][에디터 탭들][문법 선택][터미널]
         syntaxPopup.addItems(withTitles: Syntax.all.map(\.name))
@@ -668,19 +684,21 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
 
         // 메모 탭은 에디터 왼쪽 끝(사이드바 오른쪽)에 맞춰 시작 → alignTabs()
         let header = HeaderView()
-        let sidebarBtn = IconButton("sidebar.left", "사이드바 (⌘B)", self, #selector(toggleSidebar))
+        let sidebarBtn = IconButton("sidebar.left", "사이드바 (⌘B)", self, #selector(toggleExplorer))
         let right = NSStackView(views: [previewBtn, syntaxBox,
                                         IconButton("doc.text", "에디터 (⌘⇧E)", self, #selector(toggleEditor)),
                                         IconButton("terminal", "터미널 (⌘⇧T)", self, #selector(toggleTerminal))])
-        editorOnlyHeader = [editorTabs, newBtn, previewBtn, syntaxBox]
+        editorOnlyHeader = [sidebarBtn, editorTabs, newBtn, previewBtn, syntaxBox] // 에디터를 숨기면 같이 숨김
         right.spacing = 4
         right.setCustomSpacing(8, after: syntaxBox)
         headerRight = right
         editorTabs.setContentHuggingPriority(.init(750), for: .horizontal) // 탭 너비만큼, 넘치면 줄어듦
-        for v in [sidebarBtn, editorTabs, newBtn, right] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; header.addSubview(v) }
+        for v in [sidebarBtn, editorTabs, newBtn, right, termHeaderSlot] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; header.addSubview(v) }
         tabsLeading = editorTabs.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: minTabsX)
+        sidebarBtnLeading = sidebarBtn.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 78)
+        termSlotLeading = termHeaderSlot.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 70)
         NSLayoutConstraint.activate([
-            sidebarBtn.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 78),
+            sidebarBtnLeading,
             right.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -12),
             // "이하" 만 걸면 너비가 정해지지 않아 가끔 0 이 되어 탭이 사라졌음 → 오른쪽 버튼까지 꽉 채움
             editorTabs.trailingAnchor.constraint(equalTo: newBtn.leadingAnchor, constant: -4),
@@ -690,6 +708,11 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
             sidebarBtn.centerYAnchor.constraint(equalTo: header.centerYAnchor),
             editorTabs.centerYAnchor.constraint(equalTo: header.centerYAnchor),
             right.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            // 에디터를 숨기면 터미널 헤더가 여기로 (신호등 오른쪽 ~ 오른쪽 버튼 앞)
+            termSlotLeading,
+            termHeaderSlot.trailingAnchor.constraint(equalTo: right.leadingAnchor, constant: -4),
+            termHeaderSlot.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            termHeaderSlot.heightAnchor.constraint(equalToConstant: 36),
         ])
         let titlebarH = window.frame.height - window.contentLayoutRect.height
         _ = fixed(header, h: max(40, titlebarH))
@@ -715,21 +738,25 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
         }
 
         // 스택뷰 대신 직접 제약: 분할 뷰가 남은 영역을 꽉 채우도록
-        let content = DropView(), line = hairline()
+        // 헤더(+선)는 창 맨 위 칸(topSlot)에, 전체 화면에서 에디터가 보이면 에디터 칸 위(editorTopSlot)로 → placeHeader()
+        let content = DropView()
         content.onDrop = { [weak self] in self?.importExternal($0) }
-        for v in [header, line, rightSplit] { v.translatesAutoresizingMaskIntoConstraints = false; content.addSubview(v) }
-        chrome = [header, line]
-        chromeTop = rightSplit.topAnchor.constraint(equalTo: line.bottomAnchor)
-        bareTop = rightSplit.topAnchor.constraint(equalTo: content.topAnchor)
+        chromeBox = column([header, hairline()])
+        for s in [topSlot, editorTopSlot] {
+            let h = s.heightAnchor.constraint(equalToConstant: 0) // 비어 있으면 높이 0
+            h.priority = .defaultLow
+            h.isActive = true
+        }
+        for v in [topSlot, rightSplit] { v.translatesAutoresizingMaskIntoConstraints = false; content.addSubview(v) }
         NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: content.topAnchor),
-            line.topAnchor.constraint(equalTo: header.bottomAnchor),
-            chromeTop,
+            topSlot.topAnchor.constraint(equalTo: content.topAnchor),
+            rightSplit.topAnchor.constraint(equalTo: topSlot.bottomAnchor),
             rightSplit.bottomAnchor.constraint(equalTo: content.bottomAnchor),
-        ] + [header, line, rightSplit].flatMap { [
+        ] + [topSlot, rightSplit].flatMap { [
             $0.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             $0.trailingAnchor.constraint(equalTo: content.trailingAnchor),
         ] })
+        topSlot.pin(chromeBox)
         window.contentView = content
     }
 
@@ -1460,57 +1487,99 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
     /// 메모 영역에서 실제로 보이는 뷰 (텍스트 / PDF / 이미지)
     private var editorFocusTarget: NSView { doc == nil ? emptyView : pane.focusTarget }
 
-    // MARK: 집중 모드 (⌘⇧F) — 전체 화면일 때 상단 탭바 숨기기/보이기. 터미널에 포커스가 있으면 터미널만 남김
+    // MARK: 헤더 위치 · 집중 모드 (⌘⇧F)
 
-    private var chrome: [NSView] = []
-    private var chromeTop: NSLayoutConstraint!, bareTop: NSLayoutConstraint!
+    private var chromeBox: NSView!
+    private let topSlot = NSView(), editorTopSlot = NSView()
+    private var sidebarBtnLeading: NSLayoutConstraint!, termSlotLeading: NSLayoutConstraint!
+    /// 전체 화면 레이아웃 (신호등 자리 없음). 전환 애니메이션 전에 바꾸려고 styleMask 대신 알림에서 설정
+    private var fullLayout = false
     /// 켜기 전 상태 (끌 때 복원)
-    private var focusMode: (sidebar: Bool, editor: Bool, terminalOnly: Bool)?
+    private var focusMode: (sidebar: Bool, editor: Bool)?
+    private var peekMonitor: Any?
     var focusModeOn: Bool { focusMode != nil }
-    var headerVisible: Bool { !(chrome.first?.isHidden ?? true) }
+    var headerVisible: Bool { chromeBox.superview != nil }
+    var headerInEditor: Bool { chromeBox.superview === editorTopSlot }
     private var isFullScreen: Bool { window.styleMask.contains(.fullScreen) }
 
+    /// 창 모드: 헤더는 창 맨 위. 전체 화면 + 에디터 보임: 헤더를 에디터 칸 위로 → 탐색기가 맨 위까지 붙음.
+    /// 집중 모드: 헤더 없음
+    private func placeHeader() {
+        let host: NSView? = focusMode != nil ? nil : fullLayout && editorVisible ? editorTopSlot : topSlot
+        if chromeBox.superview !== host {
+            chromeBox.removeFromSuperview()
+            host?.pin(chromeBox)
+        }
+        sidebarBtnLeading.constant = fullLayout ? 8 : 78   // 전체 화면엔 신호등이 없음
+        termSlotLeading.constant = fullLayout ? 0 : 70
+        alignTabs()
+        placeTerminalHeader()
+    }
+
+    /// ⌘⇧F: 전체 화면 + 터미널이 보일 때만. 탭·헤더를 모두 숨기고 터미널만 (마우스를 맨 위로 올리면 터미널 헤더가 잠깐 나옴).
+    /// 에디터만 있을 때는 전체 화면 레이아웃(탐색기가 맨 위까지)으로 충분하므로 동작 안 함
     @objc func toggleFocusMode() {
         if let f = focusMode {
             focusMode = nil
-            setChrome(true)
+            if let m = peekMonitor { NSEvent.removeMonitor(m); peekMonitor = nil }
+            terminal.bare = false
+            placeHeader()
             if f.editor { setEditor(true) }
             if f.sidebar { setSidebar(true) }
-            if f.terminalOnly { terminal.focus(terminal.activeTerm) }
+            terminal.focus(terminal.activeTerm)
         } else {
             // 창 모드에서 헤더를 숨기면 신호등이 본문을 덮음 → 전체 화면에서만 (자가 점검은 화면을 뺏지 않으려고 창 모드로 확인)
-            guard isFullScreen || isSelfTest else { NSSound.beep(); return }
-            let termOnly = terminalVisible && terminalFocused
-            focusMode = (sidebarVisible, editorVisible, termOnly)
-            if termOnly { setSidebar(false); setEditor(false) }
-            setChrome(false)
+            guard (isFullScreen || isSelfTest), terminalVisible else { NSSound.beep(); return }
+            focusMode = (sidebarVisible, editorVisible)
+            setSidebar(false)
+            setEditor(false)
+            placeHeader()
+            terminal.bare = true
+            terminal.focus(terminal.activeTerm)
+            window.acceptsMouseMovedEvents = true
+            peekMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .mouseExited]) { [weak self] e in
+                if let self, e.window === window {
+                    let p = terminal.convert(e.locationInWindow, from: nil)
+                    let top = terminal.isFlipped ? p.y : terminal.bounds.height - p.y
+                    // 맨 위 가장자리는 메뉴 막대가 덮으니 조금 아래(12px)까지 반응, 헤더 아래로 내려가면 다시 숨김
+                    terminal.peekHeader(top < (terminal.peeking ? 44 : 12))
+                }
+                return e
+            }
         }
     }
 
-    private func setChrome(_ show: Bool) {
-        chrome.forEach { $0.isHidden = !show }
-        bareTop.isActive = !show
-        chromeTop.isActive = show
+    func windowWillEnterFullScreen(_ n: Notification) {
+        window.toolbar?.isVisible = false  // 빈 툴바(신호등 자리용)가 맨 위에 남아 헤더 탭을 가림
+        fullLayout = true
+        placeHeader()
     }
-
-    /// 전체 화면에서는 빈 툴바(신호등 자리용)가 맨 위에 남아 헤더 탭을 가림 → 전체 화면 동안 숨김
-    func windowWillEnterFullScreen(_ n: Notification) { window.toolbar?.isVisible = false }
+    func windowWillExitFullScreen(_ n: Notification) {
+        fullLayout = false
+        placeHeader()
+    }
     /// 전체 화면을 빠져나오면 툴바 복원 + 집중 모드도 끔 (헤더 없이 창 모드가 되지 않게)
     func windowDidExitFullScreen(_ n: Notification) {
         window.toolbar?.isVisible = true
         if focusMode != nil { toggleFocusMode() }
     }
 
-    @objc func toggleSidebar() { setSidebar(!sidebarVisible) }
+    /// ⌘B: 터미널 포커스면 터미널 폴더 목록, 아니면 탐색기
+    @objc func toggleSidebar() { terminalFocused ? terminal.toggleList() : setSidebar(!sidebarVisible) }
+    /// 헤더의 사이드바 버튼: 포커스와 상관없이 항상 탐색기 (터미널 포커스에서 눌러도 터미널 즐겨찾기가 접히지 않게)
+    @objc func toggleExplorer() { setSidebar(!sidebarVisible) }
     @objc func toggleTerminal() { setTerminal(!terminalVisible) }
     @objc func toggleEditor() { setEditor(!editorVisible) }
     var editorVisible: Bool { editorPane.superview != nil }
 
     /// 에디터 숨기기: 터미널이 에디터 자리(탐색기 오른쪽)로 올라가 위아래를 다 씀.
     /// 둘 다 숨길 수는 없음 → 에디터를 숨기면 터미널은 켜고, 터미널을 숨기면 에디터가 다시 나옴
+    /// 에디터를 숨기면 탐색기도 같이 숨기고, 다시 보이면 숨기기 전 상태로
+    private var sidebarBeforeEditorHide = false
     private func setEditor(_ show: Bool) {
         guard show != editorVisible else { return }
         if !show, !terminalVisible { setTerminal(true) }
+        if !show { sidebarBeforeEditorHide = sidebarVisible; setSidebar(false) }
         let side = sidebarVisible ? sidebar.frame.width : 0
         terminal.removeFromSuperview()
         if show {
@@ -1528,10 +1597,13 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
             rightSplit.setPosition(rightSplit.bounds.height / 2, ofDividerAt: 0)
         }
         editorOnlyHeader.forEach { $0.isHidden = !show }
+        placeHeader()
         if show { if !sidebarFocused { window.makeFirstResponder(editorFocusTarget) } }
         else { terminal.focus(terminal.activeTerm) }
+        if show, sidebarBeforeEditorHide { sidebarBeforeEditorHide = false; setSidebar(true) }
         updateFocusRing()
         state.editorHidden = !show
+        if !show { state.sidebar = sidebarBeforeEditorHide } // 다음 실행에서 에디터를 다시 열면 탐색기도 돌아오게
         state.save()
     }
 
@@ -1559,6 +1631,8 @@ final class MainController: NSObject, NSTextViewDelegate, NSWindowDelegate, WKNa
 
     /// 첫 메모 탭의 글자가 에디터 본문 글자와 같은 x 에서 시작하도록
     private func alignTabs() {
+        // 헤더가 에디터 칸 위에 있으면 사이드바 버튼 바로 오른쪽
+        if headerInEditor { tabsLeading.constant = 46; return }
         let editorX = sidebarVisible ? sidebar.frame.maxX + 1 : 0
         tabsLeading.constant = max(minTabsX, editorX + 12)
     }

@@ -91,6 +91,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             check(!asciiInput || t.visibleText.contains("knt42"), "터미널 키 입력 → 셸 실행 결과 (knt42) [\(t.visibleText.split(separator: "\n").suffix(4).joined(separator: " | "))]")
             check(t.visibleText.components(separatedBy: "한글입력").count >= 3, "터미널 한글 입력 (IME 확정 글자) [\(t.visibleText.split(separator: "\n").suffix(4).joined(separator: " | "))]")
+
+            // 폴더 목록: 항목 = 현재 터미널에서 cd (공백 든 경로), 새 탭이면 그 폴더에서 새 탭
+            let bmDir = "/tmp/knt 폴더\(getpid())"
+            try? FileManager.default.createDirectory(atPath: bmDir, withIntermediateDirectories: true)
+            m.terminal.run(TermBookmark(path: bmDir), newTab: false)
+            t.typeLine("echo knt-pwd:$PWD")
+            let bmUntil = Date().addingTimeInterval(4)
+            while !t.visibleText.contains("knt-pwd:" + bmDir) && Date() < bmUntil { RunLoop.main.run(until: Date().addingTimeInterval(0.2)) }
+            check(t.visibleText.contains("knt-pwd:" + bmDir), "폴더 목록 → 현재 터미널에서 cd [\(t.visibleText.split(separator: "\n").suffix(2).joined(separator: " | "))]")
+            let tc = m.terminal.tabCount
+            m.terminal.run(TermBookmark(path: bmDir), newTab: true)
+            check(m.terminal.tabCount == tc + 1, "폴더 목록 → 새 탭")
+            m.terminal.closeTab(m.terminal.tabCount - 1)
+            m.terminal.focus(t)
+            try? FileManager.default.removeItem(atPath: bmDir)
         }
         send(#selector(MainController.toggleTerminal))
 
@@ -98,12 +113,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         check(m.sidebarVisible != sb, "⌘B 사이드바 토글")
         send(#selector(MainController.toggleTerminal))
         check(m.terminalVisible && m.terminalFocused, "⌘⇧T 터미널 열림 + 포커스")
+        let sbNow = m.sidebarVisible, listNow = m.terminal.listVisible
+        send(#selector(MainController.toggleSidebar))
+        check(m.terminal.listVisible != listNow && m.sidebarVisible == sbNow, "터미널 포커스에서 ⌘B = 즐겨찾기 토글 (탐색기는 그대로)")
+        send(#selector(MainController.toggleSidebar))
+        let listBefore = m.terminal.listVisible
+        send(#selector(MainController.toggleExplorer))
+        check(m.sidebarVisible != sbNow && m.terminal.listVisible == listBefore, "터미널 포커스에서 헤더 사이드바 버튼 = 탐색기 (즐겨찾기는 그대로)")
+        send(#selector(MainController.toggleExplorer))
         check(abs(m.editorHeight - m.splitHeight / 2) < 3, "터미널이 화면 1/2 (에디터 \(Int(m.editorHeight)) / 전체 \(Int(m.splitHeight)))")
-        // ⌘⇧E 에디터 숨기기 → 터미널이 에디터 자리로, 터미널을 숨기면 에디터 다시 보임
+        // ⌘⇧E 에디터 숨기기 → 터미널이 에디터 자리로 + 탐색기도 숨김, 다시 보이면 탐색기도 복원
+        let sbE = m.sidebarVisible
+        if !sbE { send(#selector(MainController.toggleExplorer)) }
         send(#selector(MainController.toggleEditor))
-        let edHid = !m.editorVisible && m.terminalVisible && m.terminalFocused
+        let edHid = !m.editorVisible && !m.sidebarVisible && m.terminalVisible && m.terminalFocused && !m.editorHeaderVisible && m.terminal.headerLent
         send(#selector(MainController.toggleEditor))
-        check(edHid && m.editorVisible && m.terminalVisible && abs(m.editorHeight - m.splitHeight / 2) < 3, "⌘⇧E 에디터 숨기기/보이기")
+        check(edHid && m.editorVisible && m.sidebarVisible && m.editorHeaderVisible && !m.terminal.headerLent && m.terminalVisible && abs(m.editorHeight - m.splitHeight / 2) < 3,
+              "⌘⇧E 에디터 숨기기/보이기 (탐색기 · 사이드바 버튼도 같이, 터미널 헤더는 창 헤더로 올라가 한 줄)")
+        if !sbE { send(#selector(MainController.toggleExplorer)) }
         send(#selector(MainController.toggleEditor))
         send(#selector(MainController.toggleTerminal))
         check(m.editorVisible && !m.terminalVisible, "에디터 숨긴 채 터미널 닫기 → 에디터 다시 보임")
@@ -111,10 +138,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // ⌘⇧F 집중 모드: 터미널 포커스면 터미널만 + 헤더 숨김, 다시 누르면 원래대로
         let layoutBefore = (m.sidebarVisible, m.editorVisible)
         send(#selector(MainController.toggleFocusMode))
-        let fOn = m.focusModeOn && !m.headerVisible && !m.sidebarVisible && !m.editorVisible && m.terminalVisible
+        let fOn = m.focusModeOn && !m.headerVisible && !m.sidebarVisible && !m.editorVisible && m.terminalVisible && !m.terminal.headerLent && m.terminal.bare
+        m.terminal.peekHeader(true)
+        let peek = m.terminal.peeking
         send(#selector(MainController.toggleFocusMode))
-        check(fOn && !m.focusModeOn && m.headerVisible && (m.sidebarVisible, m.editorVisible) == layoutBefore && m.terminalFocused,
-              "⌘⇧F 집중 모드 (터미널만 · 헤더 숨김 → 복원)")
+        check(fOn && peek && !m.focusModeOn && m.headerVisible && !m.terminal.bare && (m.sidebarVisible, m.editorVisible) == layoutBefore && m.terminalFocused,
+              "⌘⇧F 집중 모드 (터미널만 · 헤더 숨김 · 위로 호버하면 헤더 → 복원)")
+        // 전체 화면 레이아웃: 에디터가 보이면 헤더가 에디터 칸 위로 (탐색기가 맨 위까지), 에디터를 숨기면 창 맨 위로
+        let fsNote = Notification(name: NSWindow.willEnterFullScreenNotification)
+        m.windowWillEnterFullScreen(fsNote)
+        let inEd = m.headerInEditor
+        send(#selector(MainController.toggleEditor))
+        let termTop = !m.headerInEditor && m.headerVisible && m.terminal.headerLent
+        send(#selector(MainController.toggleEditor))
+        m.windowWillExitFullScreen(fsNote)
+        m.windowDidExitFullScreen(fsNote)
+        check(inEd && termTop && !m.headerInEditor && m.headerVisible, "전체 화면: 헤더가 에디터 칸 위 / 터미널만이면 창 맨 위")
+        // 에디터만 있을 땐 ⌘⇧F 동작 안 함
+        send(#selector(MainController.toggleTerminal))
+        send(#selector(MainController.toggleFocusMode))
+        check(!m.focusModeOn && m.headerVisible, "에디터만 있을 땐 ⌘⇧F 동작 안 함")
+        send(#selector(MainController.toggleTerminal))
+        // 터미널 즐겨찾기 너비: 저장된 너비로 열리고, 최대 30%
+        let listWas = m.terminal.listVisible, widthWas = m.terminal.listWidth
+        m.terminal.setList(false)
+        m.terminal.listWidth = 230
+        m.terminal.setList(true)
+        let lw = m.terminal.list.frame.width
+        m.terminal.listWidth = 5000
+        m.terminal.setList(false); m.terminal.setList(true)
+        let lwMax = m.terminal.list.frame.width
+        m.terminal.listWidth = widthWas
+        m.terminal.setList(false); m.terminal.setList(listWas)
+        check(abs(lw - 230) < 2 && lwMax <= m.terminal.frame.width * TerminalArea.maxListFraction + 1, "터미널 즐겨찾기 너비 기억 · 최대 30% (\(lw), \(lwMax))")
+        // 터미널 탭 제목: 이 Mac 이면 경로만, 다른 호스트(ssh)면 host:경로 + 아이콘
+        check(TerminalArea.shortTitle("me@\(TerminalArea.localHost):~/Downloads") == ("~/Downloads", false)
+              && TerminalArea.shortTitle("u@remote-box:~") == ("remote-box:~", true)
+              && TerminalArea.shortTitle("ssh u@10.0.0.1").remote && !TerminalArea.shortTitle("vim a@b:c").remote,
+              "터미널 탭 제목 줄이기 · ssh 구분")
         let tabsBefore = m.terminal.tabCount
         send(#selector(MainController.newTab))
         check(m.terminal.tabCount == tabsBefore + 1, "터미널 포커스에서 ⌘T = 터미널 새 탭")
@@ -270,8 +331,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         m.window.contentView?.layoutSubtreeIfNeeded()
         if let tab = m.editorTabs.debugTabView(m.docs.count - 1) {
             let from = tab.convert(NSPoint(x: tab.bounds.midX, y: tab.bounds.midY), to: nil)
-            let body = m.debugEditorBody
-            let to = body.convert(NSPoint(x: body.bounds.maxX - 30, y: body.bounds.midY), to: nil)
+            var pv: NSView = m.editorText
+            while !(pv is EditorPane), let up = pv.superview { pv = up }
+            // 오른쪽 가장자리 영역 안쪽 (화면 배율이 다른 디스플레이에선 합성 이벤트 좌표가 조금 어긋나므로 끝에서 떨어뜨림)
+            let to = pv.convert(NSPoint(x: pv.bounds.width * 0.8, y: pv.bounds.midY), to: nil)
             func ev(_ t: NSEvent.EventType, _ p: NSPoint) -> NSEvent {
                 NSEvent.mouseEvent(with: t, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                                    windowNumber: m.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
@@ -520,12 +583,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             m.open(URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
                 .appendingPathComponent("../../../../README.md").standardizedFileURL)
             m.openSplit(m.docs.count - 1, vertical: true)
+            // 터미널 폴더 목록 모습 (예시 항목, 끝나면 원래대로)
+            let savedItems = m.terminal.list.items, savedList = m.terminal.listVisible
+            m.terminal.list.items = [TermBookmark(name: "홈", path: NSHomeDirectory()),
+                                     TermBookmark(name: "프로젝트", path: FileManager.default.currentDirectoryPath),
+                                     TermBookmark(name: "개발 서버", cmd: "ssh dev@dev.example.com")]
+            m.terminal.setList(true)
             RunLoop.main.run(until: Date().addingTimeInterval(1.5))
             let v = m.window.contentView!.superview!
             if let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
                 v.cacheDisplay(in: v.bounds, to: rep)
                 try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
             }
+            m.terminal.list.items = savedItems
+            m.terminal.setList(savedList)
             send(#selector(MainController.closeTab))
             send(#selector(MainController.toggleSidebar))
             send(#selector(MainController.toggleTerminal))

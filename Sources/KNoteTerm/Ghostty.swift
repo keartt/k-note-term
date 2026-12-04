@@ -180,6 +180,17 @@ final class GhosttyTerm: NSView, NSTextInputClient {
 
     func action(_ a: String) { if let surface { _ = ghostty_surface_binding_action(surface, a, UInt(a.utf8.count)) } }
     func clear() { action("clear_screen") }
+    /// 키보드로 친 것처럼 입력. 붙여넣기(ghostty_surface_text)는 엔터가 실행되지 않아 text 액션으로 직접 씀.
+    /// text 액션은 Zig 문자열 문법: \ 는 \\, ASCII 밖(한글 등)과 제어 문자는 \u{…} 로 (그대로 넣으면 무시됨)
+    func typeText(_ s: String) {
+        var e = ""
+        for u in s.unicodeScalars {
+            if u == "\\" { e += "\\\\" } else if u.value < 0x20 || u.value > 0x7E { e += "\\u{\(String(u.value, radix: 16))}" } else { e.unicodeScalars.append(u) }
+        }
+        action("text:" + e)
+    }
+    /// 한 줄 입력하고 실행. 앞의 ^U 로 입력 중이던 줄은 지움
+    func typeLine(_ s: String) { typeText("\u{15}" + s + "\r") }
     var processExited: Bool { surface.map { ghostty_surface_process_exited($0) } ?? true }
 
     /// 화면에 보이는 글자 (자가 점검용)
